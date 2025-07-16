@@ -303,11 +303,20 @@ export const updateOrder = async (id: string, orderData: UpdateOrderRequest): Pr
 export const updateOrderWithItems = async (id: string, orderData: UpdateOrderWithItemsRequest): Promise<Order> => {
   const db = getDatabase();
   
+  // Get the original order to check its status and payment terms
+  const originalOrder = await getOrderById(id);
+  if (!originalOrder) {
+    throw new Error(`Order with ID ${id} not found`);
+  }
+  
   // Update order information first
   await updateOrder(id, {
     orderBookerId: orderData.orderBookerId,
     orderDate: orderData.orderDate,
-    notes: orderData.notes
+    notes: orderData.notes,
+    customerId: orderData.customerId,
+    paymentTerms: orderData.paymentTerms,
+    creditApprovalReason: orderData.creditApprovalReason
   });
   
   // Delete all existing order items for this order
@@ -322,6 +331,25 @@ export const updateOrderWithItems = async (id: string, orderData: UpdateOrderWit
   const updatedOrder = await getOrderById(id);
   if (!updatedOrder) {
     throw new Error(`Failed to retrieve updated order with ID ${id}`);
+  }
+  
+  // If the order was already shipped and it's a credit order, we need to update
+  // the stock and credit transactions to reflect the changes
+  if (originalOrder.status === 'shipped' && originalOrder.paymentTerms === 'credit' && 
+      originalOrder.customerId) {
+    try {
+      // Update stock transactions
+      await updateStockTransactionsForShippedOrder(id, originalOrder, updatedOrder);
+      
+      // Update credit transaction
+      await updateCreditTransactionForShippedOrder(id, originalOrder, updatedOrder);
+      
+      console.log(`Updated stock and credit transactions for shipped order ${id}`);
+    } catch (error) {
+      console.error("Failed to update stock or credit transactions:", error);
+      // Don't fail the order update if these updates fail
+      // But log the error for troubleshooting
+    }
   }
 
   return updatedOrder;
@@ -630,7 +658,7 @@ export const confirmAndShipOrder = async (orderId: string): Promise<Order> => {
             notes: `Order #${order.id.substring(0, 8)} shipped by ${orderBookerName}`,
           });
           
-          console.log(`Credit transaction updated for shipped order ${order.id}`);
+          console.log(`Credit transaction created for shipped order ${order.id}`);
           
           // Update order with payment due date
           await db.execute(
@@ -731,4 +759,209 @@ function getSortColumn(sortField: string): string {
   };
 
   return columnMap[sortField] || 'o.order_date';
+}
+
+/**
+ * Updates stock transactions for a shipped order that has been modified
+ * This ensures inventory accurately reflects the updated order
+ */
+async function updateStockTransactionsForShippedOrder(
+  orderId: string, 
+  _originalOrder: Order, 
+  updatedOrder: Order
+): Promise<void> {
+  const db = getDatabase();
+  
+  try {
+    // Get order booker for the transaction comment
+    const orderBooker = await orderBookerService.getById(updatedOrder.orderBookerId);
+    const orderBookerName = orderBooker?.name || 'Unknown Order Booker';
+    
+    // First get all existing stock transactions for this order
+    const existingTransactions = await db.select<any[]>(
+      `SELECT id, product_id, quantity 
+       FROM stock_transactions 
+       WHERE reference_id = ? AND transaction_type = 'OUT'`,
+      [orderId]
+    );
+    
+    // Get current order items
+    const updatedItems = await getOrderItems(orderId);
+    
+    // Map of product ID to transaction ID
+    const productTransactionMap = new Map<string, { id: string, quantity: number }>();
+    existingTransactions.forEach(tx => {
+      productTransactionMap.set(tx.product_id, { id: tx.id, quantity: tx.quantity });
+    });
+    
+    // Update existing transactions or create new ones
+    for (const item of updatedItems) {
+      const existingTransaction = productTransactionMap.get(item.productId);
+      
+      if (existingTransaction) {
+        // Update existing transaction if quantity has changed
+        if (existingTransaction.quantity !== item.cartons) {
+          await db.execute(
+            `UPDATE stock_transactions 
+             SET quantity = ?, 
+                 comments = ?, 
+                 updated_at = ?
+             WHERE id = ?`,
+            [
+              item.cartons,
+              `Updated order shipment by ${orderBookerName} - ${item.cartons} cartons`,
+              new Date().toISOString(),
+              existingTransaction.id
+            ]
+          );
+        }
+        
+        // Remove from map to track processed items
+        productTransactionMap.delete(item.productId);
+      } else {
+        // Create new transaction for new product
+        const transactionId = uuidv4();
+        await db.execute(
+          `INSERT INTO stock_transactions (
+            id, product_id, transaction_type, quantity, reason, reference_id,
+            comments, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            transactionId,
+            item.productId,
+            'OUT',
+            item.cartons,
+            'SALE',
+            orderId,
+            `Updated order shipment by ${orderBookerName} - ${item.cartons} cartons`,
+            new Date().toISOString(),
+            new Date().toISOString()
+          ]
+        );
+      }
+    }
+    
+    // Delete transactions for products that were removed from the order
+    for (const [_, transaction] of productTransactionMap.entries()) {
+      await db.execute(
+        `DELETE FROM stock_transactions WHERE id = ?`,
+        [transaction.id]
+      );
+    }
+    
+  } catch (error) {
+    console.error('Error updating stock transactions:', error);
+    throw error;
+  }
+}
+
+/**
+ * Updates credit transaction for a shipped order that has been modified
+ * This ensures customer credit balances accurately reflect the updated order
+ */
+async function updateCreditTransactionForShippedOrder(
+  orderId: string, 
+  _originalOrder: Order, 
+  updatedOrder: Order
+): Promise<void> {
+  // Skip if customer ID is not available or payment terms changed from credit
+  if (!updatedOrder.customerId || updatedOrder.paymentTerms !== 'credit') {
+    return;
+  }
+  
+  try {
+    const db = getDatabase();
+    
+    // Find existing credit transaction for this order
+    const existingTransactions = await db.select<any[]>(
+      `SELECT id, amount 
+       FROM customer_credit_transactions 
+       WHERE order_id = ? AND transaction_type = 'SALE'`,
+      [orderId]
+    );
+    
+    if (existingTransactions.length === 0) {
+      // No existing transaction found, create a new one
+      const orderBooker = await orderBookerService.getById(updatedOrder.orderBookerId);
+      const orderBookerName = orderBooker?.name || 'Unknown Order Booker';
+      
+      // Calculate due date based on customer's credit days
+      const customer = await customerService.getById(updatedOrder.customerId);
+      if (!customer) {
+        throw new Error(`Customer not found: ${updatedOrder.customerId}`);
+      }
+      
+      const orderDate = new Date(updatedOrder.orderDate);
+      const dueDate = new Date(orderDate);
+      dueDate.setDate(dueDate.getDate() + (customer.creditDays || 30));
+      
+      // Create new credit transaction
+      await customerService.createCreditTransaction({
+        customerId: updatedOrder.customerId,
+        transactionType: 'SALE',
+        amount: updatedOrder.totalAmount,
+        orderId: updatedOrder.id,
+        dueDate: dueDate,
+        notes: `Updated order #${updatedOrder.id.substring(0, 8)} by ${orderBookerName}`,
+      });
+      
+      // Update order with payment due date
+      await db.execute(
+        `UPDATE orders 
+         SET payment_due_date = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [dueDate.toISOString().split('T')[0], new Date().toISOString(), orderId]
+      );
+      
+    } else {
+      // Existing transaction found, update it if amount has changed
+      const existingTransaction = existingTransactions[0];
+      
+      if (existingTransaction.amount !== updatedOrder.totalAmount) {
+        // Get current customer balance to calculate new balance after update
+        const customer = await customerService.getById(updatedOrder.customerId);
+        if (!customer) {
+          throw new Error(`Customer not found: ${updatedOrder.customerId}`);
+        }
+        
+        // Calculate balance adjustment
+        const amountDifference = updatedOrder.totalAmount - Math.abs(existingTransaction.amount);
+        const newBalance = customer.currentOutstanding + amountDifference;
+        
+        // Update transaction amount and balances
+        await db.execute(
+          `UPDATE customer_credit_transactions 
+           SET amount = ?, 
+               balance_after = ?,
+               notes = CONCAT(notes, ' (Updated)'),
+               updated_at = ?
+           WHERE id = ?`,
+          [
+            updatedOrder.totalAmount,
+            newBalance,
+            new Date().toISOString(),
+            existingTransaction.id
+          ]
+        );
+        
+        // Update customer's current outstanding balance
+        await db.execute(
+          `UPDATE customers 
+           SET current_outstanding = ?,
+               updated_at = ?
+           WHERE id = ?`,
+          [
+            newBalance,
+            new Date().toISOString(),
+            updatedOrder.customerId
+          ]
+        );
+      }
+    }
+    
+  } catch (error) {
+    console.error('Error updating credit transaction:', error);
+    throw error;
+  }
 }
